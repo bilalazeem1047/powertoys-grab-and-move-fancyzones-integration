@@ -44,6 +44,19 @@ function Get-PtDir {
 
 function Get-Sha([string]$Path) { (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower() }
 
+$WingetHint = 'To recover the stock exe, run: winget install Microsoft.PowerToys --force'
+
+# True only for the official build: valid Authenticode signature from Microsoft Corporation.
+# Our CI builds are unsigned, so they never qualify.
+function Test-MicrosoftSigned([string]$Path) {
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path
+        return (($sig.Status -eq 'Valid') -and $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -like '*Microsoft Corporation*'))
+    } catch {
+        return $false
+    }
+}
+
 $ElevatedMsg = 'PowerToys is running as administrator. Re-run this script from an elevated PowerShell.'
 
 function Test-Elevated {
@@ -126,7 +139,14 @@ try {
     $orig = "$exe.orig"
 
     if ($Restore) {
-        if (-not (Test-Path $orig)) { Write-Log 'No backup found, nothing to restore'; return }
+        if (-not (Test-Path $orig)) {
+            Write-Log "No backup found, refusing to restore. $WingetHint"
+            exit 1
+        }
+        if (-not (Test-MicrosoftSigned $orig)) {
+            Write-Log "Backup $orig is not validly signed by Microsoft Corporation, refusing to restore. $WingetHint"
+            exit 1
+        }
         Copy-Swap $orig $exe $pt
         Write-Log 'Restored original exe'
         return
@@ -138,7 +158,7 @@ try {
     $tag = 'v{0}.{1}.{2}' -f $p[0], $p[1], $p[2]
 
     $base = "https://github.com/$Repo/releases/download/$tag"
-    $tmp  = Join-Path $env:TEMP "gm-patch-$tag"
+    $tmp  = Join-Path $env:TEMP "gm-patch-$tag-$PID"
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     $newExe = Join-Path $tmp $ExeName
     $newSha = "$newExe.sha256"
@@ -165,8 +185,14 @@ try {
         return
     }
 
-    # Current exe is not the patched one, so it is a fresh official exe: refresh the backup.
-    if (Test-Path $exe) { Copy-Item -Path $exe -Destination $orig -Force }
+    # Back up only an official (Microsoft-signed) exe, so a previously patched exe never overwrites the backup.
+    if (Test-Path $exe) {
+        if (Test-MicrosoftSigned $exe) {
+            Copy-Item -Path $exe -Destination $orig -Force
+        } elseif (-not (Test-Path $orig)) {
+            Write-Log "WARNING: current $ExeName is not Microsoft-signed and no $ExeName.orig exists, so -Restore will not be available. $WingetHint"
+        }
+    }
 
     Copy-Swap $newExe $exe $pt
     Write-Log "Installed patched $ExeName for $tag (sha256 $actual)"
@@ -174,4 +200,6 @@ try {
     Write-Log "ERROR: $($_.Exception.Message)"
     if (-not $Quiet) { throw }
     exit 1
+} finally {
+    if ($tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
