@@ -1,0 +1,271 @@
+diff --git a/src/modules/GrabAndMove/GrabAndMove/main.cpp b/src/modules/GrabAndMove/GrabAndMove/main.cpp
+index f0f3df5..f32e948 100644
+--- a/src/modules/GrabAndMove/GrabAndMove/main.cpp
++++ b/src/modules/GrabAndMove/GrabAndMove/main.cpp
+@@ -137,6 +137,7 @@ struct InteractionState
+     RECT windowRect{};
+     ResizeHandle resizeHandle = ResizeHandle::None;
+     bool firstUpdate = false;
++    bool fzNotified = false; // EVENT_SYSTEM_MOVESIZESTART sent for this Move; END still owed
+ };
+ 
+ struct ActionTarget
+@@ -202,7 +203,7 @@ static constexpr int OVERLAY_BORDER_DIP = 4;
+ 
+ // Translucent white wash painted over the visible window during a drag/resize,
+ // matching the prior overlay. ~40% opacity (premultiplied white = 0x66666666).
+-static constexpr BYTE OVERLAY_FILL_ALPHA = 0x66;
++static constexpr BYTE OVERLAY_FILL_ALPHA = 0x01; // effectively invisible, but still hit-testable
+ 
+ // Count of non-modifier keys currently held. Used to suppress GrabAndMove when the
+ // modifier key is pressed while another key is already down (e.g. Q held, then modifier pressed).
+@@ -274,6 +275,10 @@ static std::optional<SettingsSnapshot> g_pendingSettings;
+ 
+ // Custom messages are handled only by the main message window.
+ static constexpr UINT WM_APPLY_SETTINGS = WM_APP + 1;
++static constexpr UINT WM_FZ_MOVESIZE_END = WM_APP + 2;
++static constexpr UINT_PTR FZ_END_TIMER_ID = 1;
++static constexpr UINT FZ_END_TIMER_INTERVAL_MS = 5;
++static constexpr ULONGLONG FZ_END_TIMEOUT_MS = 150;
+ 
+ static constexpr unsigned int ButtonBit(MouseButton button)
+ {
+@@ -568,7 +573,7 @@ static void StopInteraction();
+ static void FlushPendingClickOnModifierRelease();
+ static UINT ReplayCapturedModifier(ModifierReplay replay);
+ static void MarkButtonUpForSwallow(MouseButton button);
+-static void FinalizeTargetUpdate();
++static bool FinalizeTargetUpdate(RECT* lastSubmittedRect = nullptr);
+ static HCURSOR CursorForHandle(ResizeHandle handle);
+ static void EnsureOverlayWindow();
+ 
+@@ -629,6 +634,14 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, D
+     if (!HasModifierSession() && g_interaction.phase == InteractionPhase::Idle)
+         return;
+ 
++    // A drag kept alive after modifier release ends on mouse up, not on foreground changes.
++    if (g_interaction.phase == InteractionPhase::Active &&
++        !HasModifierSession() &&
++        IsMouseButtonPhysicallyHeld(g_interaction.button))
++    {
++        return;
++    }
++
+     const GrabAndMoveModifier modifier = HasModifierSession() ? g_modifierSession.modifier : g_settings.modifierKey;
+     if (!IsModifierPhysicallyHeld(modifier))
+     {
+@@ -739,7 +752,7 @@ static bool TryLoadSettingsFromFile(const SettingsSnapshot& current, SettingsSna
+ 
+         if (auto v = values.get_bool_value(L"showGeometry"))
+         {
+-            updated.showGeometry = *v;
++            updated.showGeometry = false; // geometry/info text intentionally disabled
+         }
+ 
+         if (auto v = values.get_bool_value(L"doNotActivateOnGameMode"))
+@@ -1046,7 +1059,8 @@ static void RenderOverlayContent(HWND hwnd, int cw, int ch)
+ 
+         {
+             PERF_SCOPE(OverlayBorder);
+-            DrawOverlayBorder(graphics, visible, g_overlayBorderThickness, g_overlayCornerRadius);
++            // Border intentionally not drawn (thickness 0 => early return).
++            DrawOverlayBorder(graphics, visible, 0, g_overlayCornerRadius);
+         }
+         graphics.Flush();
+     }
+@@ -1219,7 +1233,7 @@ static void EnsureResizeOverlayWindows()
+             nullptr);
+         if (g_hResizeBorderOverlay)
+         {
+-            SetLayeredWindowAttributes(g_hResizeBorderOverlay, 0, 255, LWA_ALPHA);
++            SetLayeredWindowAttributes(g_hResizeBorderOverlay, 0, OVERLAY_FILL_ALPHA, LWA_ALPHA);
+         }
+     }
+ 
+@@ -1722,20 +1736,67 @@ static void HideOverlay()
+     }
+ }
+ 
++// Deferred EVENT_SYSTEM_MOVESIZEEND for FancyZones: the final async SetWindowPos may not have
++// landed yet, so END is sent from the message window once the window reaches its final rect
++// (or a short timeout elapses). Every START is paired with exactly one END, in order.
++struct PendingFzEnd
++{
++    HWND hwnd = nullptr;
++    RECT expectedRect{};
++    bool hasExpectedRect = false;
++    ULONGLONG postedAtMs = 0;
++};
++
++static PendingFzEnd g_pendingFzEnd;
++
++// Sends any pending END immediately.
++static void FlushPendingFzEnd()
++{
++    if (!g_pendingFzEnd.hwnd)
++    {
++        return;
++    }
++
++    const HWND hwnd = g_pendingFzEnd.hwnd;
++    g_pendingFzEnd = {};
++    if (g_hMsgWnd)
++    {
++        KillTimer(g_hMsgWnd, FZ_END_TIMER_ID);
++    }
++    NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hwnd, OBJID_WINDOW, CHILDID_SELF);
++}
++
+ static void StopInteraction()
+ {
+     const bool wasActive = g_interaction.phase == InteractionPhase::Active;
+     const bool wasIdle = g_interaction.phase == InteractionPhase::Idle;
+     const InteractionAction action = g_interaction.action;
++    const bool fzMoveEnd = wasActive && action == InteractionAction::Move && g_interaction.fzNotified;
++    const HWND fzTarget = g_interaction.target;
++    RECT fzFinalRect{};
++    bool fzHasFinalRect = false;
+     if (wasActive)
+     {
+-        FinalizeTargetUpdate();
++        fzHasFinalRect = FinalizeTargetUpdate(fzMoveEnd ? &fzFinalRect : nullptr);
+     }
+     else
+     {
+         g_targetUpdate = {};
+     }
+     g_interaction = {};
++    if (fzMoveEnd)
++    {
++        // Never drop an END: send any earlier pending one before recording this one.
++        FlushPendingFzEnd();
++        g_pendingFzEnd.hwnd = fzTarget;
++        g_pendingFzEnd.expectedRect = fzFinalRect;
++        g_pendingFzEnd.hasExpectedRect = fzHasFinalRect;
++        g_pendingFzEnd.postedAtMs = GetTickCount64();
++        if (!g_hMsgWnd || !PostMessage(g_hMsgWnd, WM_FZ_MOVESIZE_END, 0, 0))
++        {
++            FlushPendingFzEnd();
++        }
++    }
+     HideOverlay();
+ #ifdef GRABANDMOVE_PERF_DIAGNOSTICS
+     if (wasActive)
+@@ -1937,7 +1998,9 @@ static bool RequestTargetUpdate(
+     return SubmitTargetUpdate(target, desired, action);
+ }
+ 
+-static void FinalizeTargetUpdate()
++// Submits any pending update. If lastSubmittedRect is given, it receives the last submitted
++// rect (before the state is reset); returns whether such a rect exists.
++static bool FinalizeTargetUpdate(RECT* lastSubmittedRect)
+ {
+     if (g_targetUpdate.hasPending && g_targetUpdate.target)
+     {
+@@ -1951,7 +2014,14 @@ static void FinalizeTargetUpdate()
+             true);
+     }
+ 
++    const bool hasSubmitted = g_targetUpdate.hasSubmitted;
++    if (lastSubmittedRect && hasSubmitted)
++    {
++        *lastSubmittedRect = g_targetUpdate.lastSubmitted;
++    }
++
+     g_targetUpdate = {};
++    return hasSubmitted;
+ }
+ 
+ static UINT ReplayCapturedModifier(ModifierReplay replay)
+@@ -2036,6 +2106,7 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
+     g_interaction.lastPoint = pt;
+     g_interaction.windowRect = windowRect;
+     g_interaction.firstUpdate = true;
++    g_interaction.fzNotified = false;
+     g_interaction.resizeHandle = action == InteractionAction::Resize ? GetClosestHandle(pt, windowRect) : ResizeHandle::None;
+ 
+     g_modifierSession.consumed = true;
+@@ -2049,6 +2120,14 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
+         true,
+         action == InteractionAction::Resize ? GrabAndMoveShortcutAction::Resize : GrabAndMoveShortcutAction::Move,
+         L"started");
++
++    if (action == InteractionAction::Move)
++    {
++        // Keep FancyZones' START/END pairs ordered: close any still-pending END first.
++        FlushPendingFzEnd();
++        g_interaction.fzNotified = true;
++        NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, hwnd, OBJID_WINDOW, CHILDID_SELF);
++    }
+     return true;
+ }
+ 
+@@ -2400,11 +2479,11 @@ static HookDisposition ReleaseModifierSession()
+ 
+     const bool interactionConsumedModifier =
+         g_interaction.phase == InteractionPhase::Active || g_modifierSession.consumed;
+-    if (g_interaction.phase == InteractionPhase::Active)
++    // An Active drag survives modifier release; the mouse-up handler ends it (and swallows the button-up).
++    if (g_interaction.phase != InteractionPhase::Active)
+     {
+-        MarkButtonUpForSwallow(g_interaction.button);
++        StopInteraction();
+     }
+-    StopInteraction();
+ 
+     HookDisposition disposition = HookDisposition::Chain;
+     if (interactionConsumedModifier &&
+@@ -2812,6 +2891,13 @@ static HookDisposition HandleMouseEvent(WPARAM message, const MSLLHOOKSTRUCT& mo
+ 
+     if (message == WM_MOUSEMOVE && g_interaction.phase == InteractionPhase::Active)
+     {
++        // Modifier already released (drag kept alive) and the button-up was lost: end the drag.
++        if (!HasModifierSession() && !IsMouseButtonPhysicallyHeld(g_interaction.button))
++        {
++            StopInteraction();
++            return HookDisposition::PassWithoutChaining;
++        }
++
+         ObserveTargetUpdate();
+ 
+         const ULONGLONG now = QpcMs();
+@@ -3169,6 +3255,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
+         ApplyPendingSettings();
+         return 0;
+ 
++    case WM_FZ_MOVESIZE_END:
++        if (g_pendingFzEnd.hwnd)
++        {
++            SetTimer(hwnd, FZ_END_TIMER_ID, FZ_END_TIMER_INTERVAL_MS, nullptr);
++        }
++        return 0;
++
++    case WM_TIMER:
++        if (wParam == FZ_END_TIMER_ID)
++        {
++            RECT current{};
++            if (!g_pendingFzEnd.hwnd ||
++                !g_pendingFzEnd.hasExpectedRect ||
++                !IsWindow(g_pendingFzEnd.hwnd) ||
++                !GetWindowRect(g_pendingFzEnd.hwnd, &current) ||
++                AreRectsEqual(current, g_pendingFzEnd.expectedRect) ||
++                GetTickCount64() - g_pendingFzEnd.postedAtMs >= FZ_END_TIMEOUT_MS)
++            {
++                KillTimer(hwnd, FZ_END_TIMER_ID);
++                FlushPendingFzEnd();
++            }
++            return 0;
++        }
++        break;
++
+     case WM_CLOSE:
+         DestroyWindow(hwnd);
+         return 0;
+@@ -3239,6 +3350,7 @@ static void CleanupRuntime()
+     {
+         g_targetUpdate = {};
+     }
++    FlushPendingFzEnd();
+ 
+ #ifdef GRABANDMOVE_PERF_DIAGNOSTICS
+     FlushPendingPerfReport();

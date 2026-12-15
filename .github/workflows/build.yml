@@ -1,0 +1,212 @@
+# Builds PowerToys.GrabAndMove.exe with patches/gm-fancyzones.patch applied
+# on top of a PowerToys release tag, and publishes it as a release here.
+name: build
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'PowerToys tag to build (for example v0.102.3290). Empty = newest release'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if a release for the tag already exists'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+    steps:
+      - name: Pick target tag
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            # Newest non-draft release; prereleases count (Preview builds).
+            tag=$(gh api 'repos/microsoft/PowerToys/releases?per_page=10' \
+              --jq '[.[] | select(.draft | not)][0].tag_name')
+          fi
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "Could not determine a PowerToys tag" >&2
+            exit 1
+          fi
+
+          # A push means the patch or workflow changed: always rebuild.
+          force="$INPUT_FORCE"
+          if [ "$EVENT" = "push" ]; then force=true; fi
+
+          should_build=true
+          if [ "$force" != "true" ] && \
+             gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists, skipping"
+            should_build=false
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "Target: $tag (build: $should_build)"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+    steps:
+      - name: Clone PowerToys at tag
+        run: |
+          git clone --depth 1 --branch $env:TAG https://github.com/microsoft/PowerToys src-pt
+          if ($LASTEXITCODE -ne 0) { throw "clone of $env:TAG failed" }
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: Apply patch
+        run: |
+          git -C src-pt apply --whitespace=nowarn ../self/patches/gm-fancyzones.patch
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Plain apply failed, trying 3-way"
+            git -C src-pt apply -3 --whitespace=nowarn ../self/patches/gm-fancyzones.patch
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::patch no longer applies to $env:TAG"
+            exit 1
+          }
+          git -C src-pt diff --stat
+
+      - uses: microsoft/setup-msbuild@v2
+      - uses: NuGet/setup-nuget@v2
+
+      - name: Prepare vcpkg
+        run: |
+          # The runner image ships vcpkg.
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('src-pt/vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: NuGet restore
+        run: |
+          $files = @()
+          foreach ($d in 'src-pt/src/common', 'src-pt/src/modules/GrabAndMove') {
+            $files += Get-ChildItem $d -Recurse -Filter packages.config -ErrorAction SilentlyContinue
+          }
+          foreach ($f in $files) {
+            Write-Host "restore $($f.FullName)"
+            nuget restore $f.FullName -PackagesDirectory src-pt/packages
+            if ($LASTEXITCODE -ne 0) { throw "nuget restore failed for $($f.FullName)" }
+          }
+          $proj = 'src-pt/src/modules/GrabAndMove/GrabAndMove/GrabAndMove.vcxproj'
+          # Best effort; the build step reports real problems.
+          msbuild $proj -t:restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { Write-Host "msbuild restore failed, continuing" }
+          $global:LASTEXITCODE = 0
+
+      - name: Pick Windows SDK
+        run: |
+          $inc = 'C:\Program Files (x86)\Windows Kits\10\Include'
+          $want = '10.0.26100.0'
+          $extra = ''
+          if (-not (Test-Path "$inc\$want")) {
+            $best = Get-ChildItem $inc -Directory | Where-Object Name -Match '^10\.0\.\d+\.\d+$' |
+              Sort-Object { [version]$_.Name } | Select-Object -Last 1
+            if (-not $best) { throw "No Windows 10 SDK installed" }
+            Write-Host "SDK $want missing, using $($best.Name)"
+            $extra = "-p:WindowsTargetPlatformVersion=$($best.Name)"
+          }
+          "SDK_ARG=$extra" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build
+        run: |
+          $root = (Resolve-Path src-pt).Path + '\'
+          $ver = $env:TAG.TrimStart('v')
+          $msbArgs = @(
+            'src-pt/src/modules/GrabAndMove/GrabAndMove/GrabAndMove.vcxproj',
+            '-p:Configuration=Release', '-p:Platform=x64',
+            "-p:SolutionDir=$root", "-p:Version=$ver",
+            '-m', '-v:minimal', '-fl', '-flp:logfile=msbuild.log;verbosity=normal'
+          )
+          if ($env:SDK_ARG) { $msbArgs += $env:SDK_ARG }
+          msbuild @msbArgs
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed" }
+
+      - name: Locate exe
+        id: exe
+        run: |
+          $exe = Get-ChildItem src-pt -Recurse -Filter PowerToys.GrabAndMove.exe |
+            Where-Object FullName -Match 'x64\\Release' | Select-Object -First 1
+          if (-not $exe) { throw "PowerToys.GrabAndMove.exe not found" }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $exe.FullName out/PowerToys.GrabAndMove.exe
+          # sha256sum style file: "<hash>  <name>"
+          "$hash  PowerToys.GrabAndMove.exe" | Out-File -Encoding ascii out/PowerToys.GrabAndMove.exe.sha256
+          $commit = git -C src-pt rev-parse HEAD
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          Write-Host "$($exe.FullName) sha256 $hash"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PowerToys.GrabAndMove-${{ needs.resolve.outputs.tag }}
+          path: out/*
+
+      - name: Publish release
+        run: |
+          $notes = "Patched PowerToys.GrabAndMove.exe built from PowerToys $env:TAG.`n`n" +
+                   "- SHA256: ``${{ steps.exe.outputs.hash }}```n" +
+                   "- PowerToys source commit: ${{ steps.exe.outputs.commit }}`n" +
+                   "- Unofficial build, see the README for how to install and restore."
+          $title = "Grab & Move patch for PowerToys $env:TAG"
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $env:TAG --title $title --notes $notes
+          } else {
+            gh release create $env:TAG --title $title --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "release create/edit failed" }
+          # --clobber replaces assets when forced
+          gh release upload $env:TAG out/PowerToys.GrabAndMove.exe out/PowerToys.GrabAndMove.exe.sha256 --clobber
+          if ($LASTEXITCODE -ne 0) { throw "asset upload failed" }
+
+      - name: Upload msbuild log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msbuild-log
+          path: msbuild.log
+          if-no-files-found: ignore
