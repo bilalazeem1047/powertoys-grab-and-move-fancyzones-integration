@@ -82,8 +82,12 @@ jobs:
     steps:
       - name: Clone PowerToys at tag
         run: |
-          git clone --depth 1 --branch $env:TAG https://github.com/microsoft/PowerToys src-pt
+          # Sparse checkout: only what Grab & Move needs (the full tree has paths over MAX_PATH).
+          git config --global core.longpaths true
+          git clone --depth 1 --filter=blob:none --sparse --branch $env:TAG https://github.com/microsoft/PowerToys src-pt
           if ($LASTEXITCODE -ne 0) { throw "clone of $env:TAG failed" }
+          git -C src-pt sparse-checkout set src/common src/modules/GrabAndMove src/modules/interface deps
+          if ($LASTEXITCODE -ne 0) { throw "sparse checkout of $env:TAG failed" }
 
       - name: Checkout this repo
         uses: actions/checkout@v4
