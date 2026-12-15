@@ -1,8 +1,16 @@
 diff --git a/src/modules/GrabAndMove/GrabAndMove/main.cpp b/src/modules/GrabAndMove/GrabAndMove/main.cpp
-index f0f3df5..f32e948 100644
+index f0f3df5..8fd3f23 100644
 --- a/src/modules/GrabAndMove/GrabAndMove/main.cpp
 +++ b/src/modules/GrabAndMove/GrabAndMove/main.cpp
-@@ -137,6 +137,7 @@ struct InteractionState
+@@ -58,6 +58,7 @@ enum class TargetEligibility
+     Invalid,
+     Excluded,
+     NotResizable,
++    Fullscreen,
+ };
+ 
+ enum class MouseButton : unsigned int
+@@ -137,6 +138,7 @@ struct InteractionState
      RECT windowRect{};
      ResizeHandle resizeHandle = ResizeHandle::None;
      bool firstUpdate = false;
@@ -10,7 +18,7 @@ index f0f3df5..f32e948 100644
  };
  
  struct ActionTarget
-@@ -202,7 +203,7 @@ static constexpr int OVERLAY_BORDER_DIP = 4;
+@@ -202,7 +204,7 @@ static constexpr int OVERLAY_BORDER_DIP = 4;
  
  // Translucent white wash painted over the visible window during a drag/resize,
  // matching the prior overlay. ~40% opacity (premultiplied white = 0x66666666).
@@ -19,7 +27,15 @@ index f0f3df5..f32e948 100644
  
  // Count of non-modifier keys currently held. Used to suppress GrabAndMove when the
  // modifier key is pressed while another key is already down (e.g. Q held, then modifier pressed).
-@@ -274,6 +275,10 @@ static std::optional<SettingsSnapshot> g_pendingSettings;
+@@ -246,6 +248,7 @@ static ULONGLONG g_lastMoveTick = 0;
+ 
+ // Cached system cursors (loaded once at startup) – fix #6
+ static HCURSOR g_curSizeAll = nullptr;
++static HCURSOR g_curArrow = nullptr;
+ static HCURSOR g_curSizeNWSE = nullptr;
+ static HCURSOR g_curSizeNESW = nullptr;
+ static HCURSOR g_curSizeNS = nullptr;
+@@ -274,6 +277,10 @@ static std::optional<SettingsSnapshot> g_pendingSettings;
  
  // Custom messages are handled only by the main message window.
  static constexpr UINT WM_APPLY_SETTINGS = WM_APP + 1;
@@ -30,7 +46,7 @@ index f0f3df5..f32e948 100644
  
  static constexpr unsigned int ButtonBit(MouseButton button)
  {
-@@ -568,7 +573,7 @@ static void StopInteraction();
+@@ -568,7 +575,7 @@ static void StopInteraction();
  static void FlushPendingClickOnModifierRelease();
  static UINT ReplayCapturedModifier(ModifierReplay replay);
  static void MarkButtonUpForSwallow(MouseButton button);
@@ -39,7 +55,7 @@ index f0f3df5..f32e948 100644
  static HCURSOR CursorForHandle(ResizeHandle handle);
  static void EnsureOverlayWindow();
  
-@@ -629,6 +634,14 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, D
+@@ -629,6 +636,14 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, D
      if (!HasModifierSession() && g_interaction.phase == InteractionPhase::Idle)
          return;
  
@@ -54,7 +70,7 @@ index f0f3df5..f32e948 100644
      const GrabAndMoveModifier modifier = HasModifierSession() ? g_modifierSession.modifier : g_settings.modifierKey;
      if (!IsModifierPhysicallyHeld(modifier))
      {
-@@ -739,7 +752,7 @@ static bool TryLoadSettingsFromFile(const SettingsSnapshot& current, SettingsSna
+@@ -739,7 +754,7 @@ static bool TryLoadSettingsFromFile(const SettingsSnapshot& current, SettingsSna
  
          if (auto v = values.get_bool_value(L"showGeometry"))
          {
@@ -63,7 +79,7 @@ index f0f3df5..f32e948 100644
          }
  
          if (auto v = values.get_bool_value(L"doNotActivateOnGameMode"))
-@@ -1046,7 +1059,8 @@ static void RenderOverlayContent(HWND hwnd, int cw, int ch)
+@@ -1046,7 +1061,8 @@ static void RenderOverlayContent(HWND hwnd, int cw, int ch)
  
          {
              PERF_SCOPE(OverlayBorder);
@@ -73,7 +89,7 @@ index f0f3df5..f32e948 100644
          }
          graphics.Flush();
      }
-@@ -1219,7 +1233,7 @@ static void EnsureResizeOverlayWindows()
+@@ -1219,7 +1235,7 @@ static void EnsureResizeOverlayWindows()
              nullptr);
          if (g_hResizeBorderOverlay)
          {
@@ -82,7 +98,16 @@ index f0f3df5..f32e948 100644
          }
      }
  
-@@ -1722,20 +1736,67 @@ static void HideOverlay()
+@@ -1662,7 +1678,7 @@ static void RepositionOverlay(int x, int y, int w, int h)
+             y,
+             w,
+             h,
+-            g_interaction.action == InteractionAction::Resize ? CursorForHandle(g_interaction.resizeHandle) : g_curSizeAll);
++            g_interaction.action == InteractionAction::Resize ? CursorForHandle(g_interaction.resizeHandle) : g_curArrow);
+         return;
+     }
+ 
+@@ -1722,20 +1738,67 @@ static void HideOverlay()
      }
  }
  
@@ -151,7 +176,7 @@ index f0f3df5..f32e948 100644
      HideOverlay();
  #ifdef GRABANDMOVE_PERF_DIAGNOSTICS
      if (wasActive)
-@@ -1937,7 +1998,9 @@ static bool RequestTargetUpdate(
+@@ -1937,7 +2000,9 @@ static bool RequestTargetUpdate(
      return SubmitTargetUpdate(target, desired, action);
  }
  
@@ -162,7 +187,7 @@ index f0f3df5..f32e948 100644
  {
      if (g_targetUpdate.hasPending && g_targetUpdate.target)
      {
-@@ -1951,7 +2014,14 @@ static void FinalizeTargetUpdate()
+@@ -1951,7 +2016,14 @@ static void FinalizeTargetUpdate()
              true);
      }
  
@@ -177,7 +202,7 @@ index f0f3df5..f32e948 100644
  }
  
  static UINT ReplayCapturedModifier(ModifierReplay replay)
-@@ -2036,6 +2106,7 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
+@@ -2036,6 +2108,7 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
      g_interaction.lastPoint = pt;
      g_interaction.windowRect = windowRect;
      g_interaction.firstUpdate = true;
@@ -185,7 +210,13 @@ index f0f3df5..f32e948 100644
      g_interaction.resizeHandle = action == InteractionAction::Resize ? GetClosestHandle(pt, windowRect) : ResizeHandle::None;
  
      g_modifierSession.consumed = true;
-@@ -2049,6 +2120,14 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
+@@ -2044,11 +2117,19 @@ static bool BeginInteraction(InteractionAction action, MouseButton button, HWND
+     PrepareOverlayMetrics(hwnd);
+     ShowOverlay(
+         windowRect,
+-        action == InteractionAction::Resize ? CursorForHandle(g_interaction.resizeHandle) : g_curSizeAll);
++        action == InteractionAction::Resize ? CursorForHandle(g_interaction.resizeHandle) : g_curArrow);
+     TraceShortcutUse(
          true,
          action == InteractionAction::Resize ? GrabAndMoveShortcutAction::Resize : GrabAndMoveShortcutAction::Move,
          L"started");
@@ -200,7 +231,7 @@ index f0f3df5..f32e948 100644
      return true;
  }
  
-@@ -2400,11 +2479,11 @@ static HookDisposition ReleaseModifierSession()
+@@ -2400,11 +2481,11 @@ static HookDisposition ReleaseModifierSession()
  
      const bool interactionConsumedModifier =
          g_interaction.phase == InteractionPhase::Active || g_modifierSession.consumed;
@@ -215,7 +246,51 @@ index f0f3df5..f32e948 100644
  
      HookDisposition disposition = HookDisposition::Chain;
      if (interactionConsumedModifier &&
-@@ -2812,6 +2891,13 @@ static HookDisposition HandleMouseEvent(WPARAM message, const MSLLHOOKSTRUCT& mo
+@@ -2602,6 +2683,30 @@ static HWND ResolveTargetWindow(POINT pt)
+     return hwnd;
+ }
+ 
++static bool IsFullscreenWindow(HWND hwnd)
++{
++    if (IsZoomed(hwnd))
++    {
++        return false;
++    }
++
++    RECT rc{};
++    if (!GetWindowRect(hwnd, &rc))
++    {
++        return false;
++    }
++
++    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    MONITORINFO mi{ sizeof(mi) };
++    if (!monitor || !GetMonitorInfoW(monitor, &mi))
++    {
++        return false;
++    }
++
++    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
++           rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
++}
++
+ static ActionTarget ResolveActionTarget(POINT point, InteractionAction action)
+ {
+     HWND window = ResolveTargetWindow(point);
+@@ -2615,6 +2720,12 @@ static ActionTarget ResolveActionTarget(POINT point, InteractionAction action)
+         return { window, TargetEligibility::Excluded };
+     }
+ 
++    // Not cached: windows enter/leave fullscreen at any time.
++    if (IsFullscreenWindow(window))
++    {
++        return { window, TargetEligibility::Fullscreen };
++    }
++
+     if (action == InteractionAction::Resize &&
+         !(GetWindowLongW(window, GWL_STYLE) & WS_THICKFRAME))
+     {
+@@ -2812,6 +2923,13 @@ static HookDisposition HandleMouseEvent(WPARAM message, const MSLLHOOKSTRUCT& mo
  
      if (message == WM_MOUSEMOVE && g_interaction.phase == InteractionPhase::Active)
      {
@@ -229,7 +304,16 @@ index f0f3df5..f32e948 100644
          ObserveTargetUpdate();
  
          const ULONGLONG now = QpcMs();
-@@ -3169,6 +3255,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
+@@ -3144,7 +3262,7 @@ static void ApplyPendingSettings()
+                     g_overlayInfoY,
+                     g_overlayInfoW,
+                     g_overlayInfoH,
+-                    g_curSizeAll);
++                    g_curArrow);
+             }
+             else
+             {
+@@ -3169,6 +3287,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
          ApplyPendingSettings();
          return 0;
  
@@ -261,7 +345,7 @@ index f0f3df5..f32e948 100644
      case WM_CLOSE:
          DestroyWindow(hwnd);
          return 0;
-@@ -3239,6 +3350,7 @@ static void CleanupRuntime()
+@@ -3239,6 +3382,7 @@ static void CleanupRuntime()
      {
          g_targetUpdate = {};
      }
@@ -269,3 +353,11 @@ index f0f3df5..f32e948 100644
  
  #ifdef GRABANDMOVE_PERF_DIAGNOSTICS
      FlushPendingPerfReport();
+@@ -3436,6 +3580,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
+     }
+     // Pre-load system cursors (fix #6 – avoid LoadCursorW in hot path)
+     g_curSizeAll = LoadCursorW(nullptr, IDC_SIZEALL);
++    g_curArrow = LoadCursorW(nullptr, IDC_ARROW);
+     g_curSizeNWSE = LoadCursorW(nullptr, IDC_SIZENWSE);
+     g_curSizeNESW = LoadCursorW(nullptr, IDC_SIZENESW);
+     g_curSizeWE = LoadCursorW(nullptr, IDC_SIZEWE);
