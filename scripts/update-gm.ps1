@@ -4,7 +4,9 @@
 .DESCRIPTION
   Default       : download the patched exe for the installed version, verify, swap, restart PowerToys.
   -Restore      : put the original exe back.
-  -Install      : register a per-user scheduled task (logon + daily) that runs this script quietly.
+  -Install      : register a scheduled task (logon + daily, run level Highest) that runs this script quietly.
+                  Must be run from an elevated PowerShell.
+  Note          : if PowerToys runs as administrator, run this script from an elevated PowerShell too.
   -Uninstall    : remove that task.
   -Quiet        : no console output (log file only).
 #>
@@ -42,39 +44,80 @@ function Get-PtDir {
 
 function Get-Sha([string]$Path) { (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower() }
 
+$ElevatedMsg = 'PowerToys is running as administrator. Re-run this script from an elevated PowerShell.'
+
+function Test-Elevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Returns $true when no PowerToys process remains (all stopped), $false if some survive 15 s.
 function Stop-PowerToys {
-    $procs = Get-Process -Name 'PowerToys*' -ErrorAction SilentlyContinue
-    if ($procs) {
-        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        $procs | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
-    }
+    $procs = @(Get-Process -Name 'PowerToys*' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $true }
+    # An elevated process cannot be stopped from a non-elevated shell (access denied); log it, keep going.
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue -ErrorVariable stopErr
+    if ($stopErr) { Write-Log "Stop-Process: $($stopErr[0].Exception.Message)" }
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $left = @(Get-Process -Name 'PowerToys*' -ErrorAction SilentlyContinue)
+        if ($left.Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    return $false
 }
 
 function Copy-Swap([string]$Source, [string]$Dest, [string]$PtDir) {
-    Stop-PowerToys
+    if (-not (Stop-PowerToys)) {
+        Write-Log "ERROR: $ElevatedMsg"
+        exit 1
+    }
     Copy-Item -Path $Source -Destination $Dest -Force
     Start-Process -FilePath (Join-Path $PtDir 'PowerToys.exe')
 }
 
-# --- scheduled task management (no admin needed for a per-user task) ---
+# --- scheduled task management ---
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Write-Log "Removed scheduled task '$TaskName'"
     return
 }
 if ($Install) {
+    if (-not (Test-Elevated)) {
+        Write-Log 'Run -Install from an elevated PowerShell'
+        exit 1
+    }
     $target = Join-Path $DataDir 'update-gm.ps1'
     if ($MyInvocation.MyCommand.Path -and ($MyInvocation.MyCommand.Path -ne $target)) {
         Copy-Item -Path $MyInvocation.MyCommand.Path -Destination $target -Force
     }
+    if (-not (Test-Path -LiteralPath $target)) {
+        Write-Log "ERROR: script copy not found at $target. Save the script to a file and run it from there with -Install."
+        exit 1
+    }
     $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Quiet -Repo {1}' -f $target, $Repo
     $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argLine
-    $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME), (New-ScheduledTaskTrigger -Daily -At '12:00'))
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Highest
+    $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $me), (New-ScheduledTaskTrigger -Daily -At '12:00'))
     $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings -Principal $principal `
         -Description 'Keeps the patched PowerToys Grab & Move exe in place' -Force | Out-Null
-    Write-Log "Registered scheduled task '$TaskName' (logon and daily)"
+    Write-Log "Registered scheduled task '$TaskName' (logon and daily, highest privileges)"
     return
+}
+
+# Fail early when PowerToys is configured to run elevated and we are not.
+if (-not (Test-Elevated)) {
+    $settingsFile = Join-Path $env:LOCALAPPDATA 'Microsoft\PowerToys\settings.json'
+    if (Test-Path -LiteralPath $settingsFile) {
+        $runElevated = $false
+        try { $runElevated = ((Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json).run_elevated -eq $true) } catch { }
+        if ($runElevated) {
+            Write-Log $ElevatedMsg
+            exit 1
+        }
+    }
 }
 
 try {

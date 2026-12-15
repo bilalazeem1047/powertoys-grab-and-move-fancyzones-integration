@@ -12,16 +12,22 @@ Unofficial patched build of `PowerToys.GrabAndMove.exe`, tracking
 
 Only `src/modules/GrabAndMove/GrabAndMove/main.cpp` is changed (`patches/gm-fancyzones.patch`).
 
-## Install (Windows, no admin needed)
+## Install (Windows)
 
 ```powershell
 irm https://raw.githubusercontent.com/bilalazeem1047/powertoys-grab-and-move-fancyzones-integration/main/scripts/update-gm.ps1 -OutFile update-gm.ps1; .\update-gm.ps1; .\update-gm.ps1 -Install
 ```
 
 The first command swaps in the patched exe for your installed PowerToys version
-and restarts PowerToys. `-Install` adds a per-user scheduled task
+and restarts PowerToys. `-Install` adds a scheduled task
 ("PowerToys GM Patch") that re-checks at logon and daily. If PowerShell blocks
 the script, run it with `powershell -ExecutionPolicy Bypass -File .\update-gm.ps1`.
+
+If PowerToys runs as administrator ("Always run as administrator" in its
+settings), run these commands from an elevated PowerShell, otherwise the exe
+cannot be replaced (the script stops with a message and changes nothing).
+`-Install` always needs an elevated PowerShell: the scheduled task is
+registered with highest privileges so it can restart PowerToys elevated.
 
 ## Restore the original
 
